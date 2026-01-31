@@ -19,13 +19,12 @@ class SkyNet:
         self.model = None
         self.model_type = None
         self.config = None
-        self.workers = []
-        self.shards = {}
-        self.pipeline_stages = []
-        self.stage_layers = []
+        self.nodes = []  # All connected SkyNodes
+        self.clusters = {}  # cluster_id -> list of (node_id, conn)
         self.model_ready = False
-        self.current_worker_count = 0
+        self.current_node_count = 0
         self.logger = SkyLog()
+        self.mlp_configs = {}  # layer_idx -> MLP configuration
 
     def load_model(self):
         self.logger.info(f"Loading model: {self.modelname}")
@@ -109,165 +108,265 @@ class SkyNet:
             return self.model.encoder.layer
         raise ValueError(f"Cannot extract layers from {self.model_type}")
     
-    def get_linear_layers(self, layer):
-        """This method is kept for backward compatibility but not used in pipeline mode"""
-        linear_weights = {}
-        
+    def get_mlp_dimensions(self, layer):
+        """Extract MLP dimensions from a transformer layer"""
         for name, module in layer.named_modules():
             if isinstance(module, torch.nn.Linear):
-                linear_weights[name] = {
-                    'weight': module.weight,
-                    'bias': module.bias if module.bias is not None else None
-                }
-        
-        return linear_weights
+                if any(x in name.lower() for x in ['mlp', 'ffn', 'fc1', 'c_fc', 'up_proj']):
+                    # Found the expansion layer
+                    input_size = module.in_features
+                    hidden_size = module.out_features
+                    return input_size, hidden_size
+        raise ValueError("Could not determine MLP dimensions")
 
     def skysplit(self):
-        self.logger.info("Starting distributed model splitting...")
+        """Configure distributed MLP processing across nodes organized into clusters.
         
-        num_workers = len(self.workers)
-        if num_workers == 0:
-            self.logger.error("No workers available")
+        Architecture:
+        - Each transformer layer's MLP = 1 Cluster
+        - Nodes in the same cluster share the MLP computation
+        - Total neurons are split across nodes in the cluster
+        """
+        self.logger.info("Configuring SkyNet cluster architecture...")
+        
+        num_nodes = len(self.nodes)
+        if num_nodes == 0:
+            self.logger.error("No nodes available")
             return
-        
-        self.shards = {}
-        self.logger.info("Cleared existing shards")
         
         layers = self.get_model_layers()
         num_layers = len(layers)
-        hidden_size = self.config.hidden_size
         
-        max_tensor_splits = hidden_size
+        # Get MLP dimensions from first layer
+        input_size, hidden_size = self.get_mlp_dimensions(layers[0])
         
-        if num_workers <= max_tensor_splits:
-            num_pipeline_stages = min(num_layers, max(1, num_workers // 64))
-            workers_per_stage = num_workers // num_pipeline_stages
+        self.logger.info(f"Model: {num_layers} layers, MLP: {input_size} -> {hidden_size}")
+        self.logger.info(f"Nodes available: {num_nodes}")
+        
+        # Validate: need at least as many nodes as we can distribute
+        # Each node gets at least 1 neuron
+        if num_nodes > hidden_size:
+            self.logger.warning(f"More nodes ({num_nodes}) than neurons ({hidden_size})")
+            self.logger.warning(f"Some nodes will be idle")
+            effective_nodes = hidden_size
         else:
-            num_pipeline_stages = num_layers
-            workers_per_stage = num_workers // num_layers
+            effective_nodes = num_nodes
         
-        # TENSOR PARALLELISM: Split layers across workers
-        # All workers work on all layers, but each gets a slice of the weights
-        num_pipeline_stages = 1
-        workers_per_stage = num_workers
+        # Validate matrix math: hidden_size should be distributable
+        neurons_per_node = hidden_size // effective_nodes
+        remainder = hidden_size % effective_nodes
         
-        self.logger.info(f"Strategy: Tensor parallelism - 1 stage, {workers_per_stage} workers")
+        if neurons_per_node == 0:
+            self.logger.error("Not enough neurons to distribute")
+            return
         
-        self.pipeline_stages = []
-        self.stage_layers = []
+        self.logger.info(f"Distribution: {neurons_per_node} neurons/node (+{remainder} for some)")
         
-        # Single stage with all workers processing all layers
-        self.pipeline_stages.append(list(range(num_workers)))
-        self.stage_layers.append(list(range(num_layers)))
+        # Create cluster assignments
+        # All nodes belong to a single cluster (cluster 0) for MLP computation
+        # This can be extended to multiple clusters for pipeline parallelism
+        self.clusters = {0: []}
         
-        self.logger.info(f"  Stage 0: Workers {list(range(num_workers))}, Layers {list(range(num_layers))}")
-        
-        # Split weights with parallelism type annotations
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        import os
-        
-        num_threads = min(os.cpu_count() or 4, num_layers)
-        self.logger.info(f"Using {num_threads} threads for parallel splitting")
-        
-        def split_layer(stage_workers, layer_idx):
-            layer = layers[layer_idx]
-            num_stage_workers = len(stage_workers)
+        # Configure each node
+        for node_id in range(effective_nodes):
+            conn = self.nodes[node_id]
             
-            linear_layers = self.get_linear_layers(layer)
-            layer_shards = {}
+            # Calculate neurons for this node
+            node_neurons = neurons_per_node + (1 if node_id < remainder else 0)
             
-            for local_idx, global_worker_id in enumerate(stage_workers):
-                layer_shards[global_worker_id] = {'operations': []}
-                
-                for layer_name, weights in linear_layers.items():
-                    weight = weights['weight']
-                    bias = weights['bias']
-                    
-                    # Determine parallelism type based on layer name
-                    # Column-parallel: split output features (dim=0), concatenate results
-                    # Row-parallel: split input features (dim=1), sum results
-                    
-                    parallel_type = 'column'  # default
-                    
-                    # Attention output and MLP down projections are row-parallel
-                    if any(name in layer_name.lower() for name in ['o_proj', 'out_proj', 'dense', 'c_proj', 'down_proj']):
-                        # Check if it's the final projection in attention or MLP
-                        if 'attn' in layer_name.lower() or 'attention' in layer_name.lower():
-                            if not any(x in layer_name.lower() for x in ['q_proj', 'k_proj', 'v_proj', 'query', 'key', 'value']):
-                                parallel_type = 'row'
-                        elif 'mlp' in layer_name.lower() or 'fc' in layer_name.lower():
-                            # MLP down projection
-                            parallel_type = 'row'
-                    
-                    if parallel_type == 'column':
-                        # Split along output dimension (dim=0)
-                        weight_shards = torch.chunk(weight, num_stage_workers, dim=0)
-                        weight_shard = weight_shards[local_idx]
-                        
-                        if bias is not None:
-                            bias_shards = torch.chunk(bias, num_stage_workers, dim=0)
-                            bias_shard = bias_shards[local_idx]
-                        else:
-                            bias_shard = None
-                    else:  # row-parallel
-                        # Split along input dimension (dim=1)
-                        weight_shards = torch.chunk(weight, num_stage_workers, dim=1)
-                        weight_shard = weight_shards[local_idx]
-                        
-                        # For row-parallel, only first worker gets bias
-                        bias_shard = bias if local_idx == 0 else None
-                    
-                    layer_shards[global_worker_id]['operations'].append({
-                        'name': layer_name,
-                        'weight': weight_shard,
-                        'bias': bias_shard,
-                        'parallel_type': parallel_type
-                    })
+            # Assign to cluster 0
+            self.clusters[0].append((node_id, conn))
             
-            return layer_idx, layer_shards
+            # Build layer configuration
+            layers_config = {}
+            for layer_idx in range(num_layers):
+                layers_config[layer_idx] = {
+                    'input_size': input_size,
+                    'num_neurons': node_neurons
+                }
+            
+            config = {
+                'cmd': 'CONFIGURE_NODE',
+                'cluster_id': 0,
+                'num_neurons': node_neurons,
+                'input_size': input_size,
+                'layers': layers_config
+            }
+            
+            self.send_large_data(conn, config)
+            self.logger.info(f"  [+] Node {node_id} -> Cluster 0: {node_neurons} neurons")
         
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = []
-            for stage_workers, stage_layers in zip(self.pipeline_stages, self.stage_layers):
-                for layer_idx in stage_layers:
-                    future = executor.submit(split_layer, stage_workers, layer_idx)
-                    futures.append(future)
-            
-            for future in as_completed(futures):
-                layer_idx, layer_shards = future.result()
-                self.shards[layer_idx] = layer_shards
-        
-        for worker_id, conn in enumerate(self.workers):
-            worker_stage = None
-            for stage_idx, stage_workers in enumerate(self.pipeline_stages):
-                if worker_id in stage_workers:
-                    worker_stage = stage_idx
-                    break
-            
-            if worker_stage is None:
-                continue
-            
-            assigned_layers = self.stage_layers[worker_stage]
-            worker_shards = []
-            for layer_idx in assigned_layers:
-                if layer_idx in self.shards and worker_id in self.shards[layer_idx]:
-                    shard_data = {
-                        'layer': layer_idx,
-                        'operations': self.shards[layer_idx][worker_id]['operations']
-                    }
-                    worker_shards.append(shard_data)
-            
-            self.send_large_data(conn, {'cmd': 'LOAD_SHARDS', 'shards': worker_shards})
-            self.logger.info(f"  [+] Worker {worker_id} loaded {len(worker_shards)} layer shards")
+        # Mark idle nodes if any
+        for node_id in range(effective_nodes, num_nodes):
+            self.logger.info(f"  [-] Node {node_id}: idle (insufficient neurons)")
         
         self.model_ready = True
-        self.logger.info("✓ Model splitting completed")
+        self.logger.info(f"✓ Cluster configuration complete")
+        self.logger.info(f"  Cluster 0: {len(self.clusters[0])} nodes, {hidden_size} total neurons")
+    
+    def process_layer_with_distributed_mlp(self, layer_idx, hidden_states, attention_mask=None, position_ids=None):
+        """Process one transformer layer with distributed MLP"""
+        self.logger.info(f"Processing layer {layer_idx}...")
+        
+        # Step 1: Compute attention locally on server
+        layers = self.get_model_layers()
+        layer = layers[layer_idx]
+        
+        with torch.no_grad():
+            residual = hidden_states
+            
+            # Pre-attention layer norm
+            if hasattr(layer, 'input_layernorm'):
+                hidden_states = layer.input_layernorm(hidden_states)
+            elif hasattr(layer, 'ln_1'):
+                hidden_states = layer.ln_1(hidden_states)
+            
+            # Compute attention with proper arguments
+            if hasattr(layer, 'self_attn'):  # LLaMA/Mistral style
+                # Prepare position embeddings if needed
+                if self.model_type == 'causal' and hasattr(self.model, 'model'):
+                    if hasattr(self.model.model, 'rotary_emb'):
+                        # Generate position IDs if not provided
+                        if position_ids is None:
+                            batch_size, seq_len = hidden_states.shape[:2]
+                            position_ids = torch.arange(seq_len, dtype=torch.long, device=hidden_states.device)
+                            position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
+                        
+                        # Get rotary embeddings
+                        cos, sin = self.model.model.rotary_emb(hidden_states, position_ids)
+                        position_embeddings = (cos, sin)
+                    else:
+                        position_embeddings = None
+                    
+                    # Generate attention mask if not provided
+                    if attention_mask is None:
+                        batch_size, seq_len = hidden_states.shape[:2]
+                        attention_mask = torch.ones((batch_size, seq_len), device=hidden_states.device)
+                    
+                    # Call attention with all required arguments
+                    if position_embeddings is not None:
+                        attn_output = layer.self_attn(
+                            hidden_states,
+                            attention_mask=attention_mask,
+                            position_embeddings=position_embeddings
+                        )[0]
+                    else:
+                        attn_output = layer.self_attn(
+                            hidden_states,
+                            attention_mask=attention_mask
+                        )[0]
+                else:
+                    attn_output = layer.self_attn(hidden_states)[0]
+                    
+            elif hasattr(layer, 'attn'):  # GPT-2 style
+                attn_output = layer.attn(hidden_states)[0]
+            else:
+                attn_output = hidden_states
+            
+            # Add residual connection
+            hidden_states = residual + attn_output
+            
+            # Pre-MLP layer norm
+            residual = hidden_states
+            if hasattr(layer, 'post_attention_layernorm'):
+                mlp_input = layer.post_attention_layernorm(hidden_states)
+            elif hasattr(layer, 'ln_2'):
+                mlp_input = layer.ln_2(hidden_states)
+            else:
+                mlp_input = hidden_states
+        
+        # Step 2: Send to all nodes in cluster 0 for distributed MLP
+        cluster_id = 0
+        cluster_nodes = self.clusters.get(cluster_id, [])
+        self.logger.info(f"  Distributing MLP to Cluster {cluster_id} ({len(cluster_nodes)} nodes)...")
+        
+        task = {
+            'cmd': 'COMPUTE',
+            'layer': layer_idx,
+            'cluster_id': cluster_id,
+            'input': mlp_input.detach()
+        }
+        
+        # Send to all nodes in the cluster
+        for node_id, conn in cluster_nodes:
+            self.send_large_data(conn, task)
+        
+        # Step 3: Collect results from all nodes and aggregate
+        mlp_outputs = []
+        for node_id, conn in cluster_nodes:
+            result = self.recv_large_data(conn)
+            if result and result.get('output') is not None:
+                mlp_outputs.append(result['output'])
+        
+        # Sum all node outputs (each computed a slice of neurons)
+        mlp_output = torch.sum(torch.stack(mlp_outputs), dim=0)
+        
+        # Step 4: Apply residual connection
+        with torch.no_grad():
+            hidden_states = residual + mlp_output
+        
+        self.logger.info(f"  ✓ Layer {layer_idx} complete")
+        return hidden_states
+    
+    def forward_with_distributed_mlp(self, input_ids):
+        """Full forward pass with layer-by-layer distributed MLP"""
+        if not self.model_ready:
+            self.logger.error("Model not ready")
+            return None
+        
+        self.logger.info("Starting forward pass...")
+        
+        with torch.no_grad():
+            # Get embeddings locally
+            if hasattr(self.model, 'model'):
+                hidden_states = self.model.model.embed_tokens(input_ids)
+            elif hasattr(self.model, 'transformer'):
+                hidden_states = self.model.transformer.wte(input_ids)
+                # Add position embeddings for GPT-2
+                if hasattr(self.model.transformer, 'wpe'):
+                    positions = torch.arange(input_ids.size(1), device=input_ids.device)
+                    hidden_states = hidden_states + self.model.transformer.wpe(positions)
+            else:
+                hidden_states = input_ids
+            
+            # Create attention mask
+            batch_size, seq_len = input_ids.shape
+            attention_mask = torch.ones((batch_size, seq_len), device=input_ids.device)
+            
+            # Generate position IDs
+            position_ids = torch.arange(seq_len, dtype=torch.long, device=input_ids.device)
+            position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
+            
+            # Process each layer sequentially
+            layers = self.get_model_layers()
+            for layer_idx in range(len(layers)):
+                hidden_states = self.process_layer_with_distributed_mlp(
+                    layer_idx, 
+                    hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids
+                )
+            
+            # Final layer norm
+            if hasattr(self.model, 'model') and hasattr(self.model.model, 'norm'):
+                hidden_states = self.model.model.norm(hidden_states)
+            elif hasattr(self.model, 'transformer') and hasattr(self.model.transformer, 'ln_f'):
+                hidden_states = self.model.transformer.ln_f(hidden_states)
+            
+            # Get final logits locally
+            if hasattr(self.model, 'lm_head'):
+                logits = self.model.lm_head(hidden_states)
+            else:
+                logits = hidden_states
+        
+        self.logger.info("✓ Forward pass complete")
+        return logits
 
-    def register_worker(self):
-        self.current_worker_count += 1
-        self.logger.info(f"Worker registered. Total workers: {self.current_worker_count}")
+    def register_node(self):
+        self.current_node_count += 1
+        self.logger.info(f"SkyNode registered. Total nodes: {self.current_node_count}")
 
-    def deregister_worker(self):
-        if self.current_worker_count > 0:
-            self.current_worker_count -= 1
-        self.logger.info(f"Worker deregistered. Total workers: {self.current_worker_count}")
+    def deregister_node(self):
+        if self.current_node_count > 0:
+            self.current_node_count -= 1
+        self.logger.info(f"SkyNode deregistered. Total nodes: {self.current_node_count}")

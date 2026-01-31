@@ -2,14 +2,31 @@
 import socket
 import pickle
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
+
+class DynamicMLP(nn.Module):
+    """Dynamic MLP with up/gate/down projections and swish activation"""
+    def __init__(self, input_size, hidden_size):
+        super().__init__()
+        self.up_proj = nn.Linear(input_size, hidden_size, bias=False)
+        self.gate_proj = nn.Linear(input_size, hidden_size, bias=False)
+        self.down_proj = nn.Linear(hidden_size, input_size, bias=False)
+    
+    def forward(self, x):
+        # SwiGLU: up_proj(x) * swish(gate_proj(x))
+        up = self.up_proj(x)
+        gate = self.gate_proj(x)
+        hidden = up * F.silu(gate)  # SiLU is swish
+        output = self.down_proj(hidden)
+        return output
 
 class Worker:
     def __init__(self, server_host='localhost', server_port=6000, worker_id=0):
         self.server_host = server_host
         self.server_port = server_port
         self.worker_id = worker_id
-        self.shards = {}
+        self.mlp_layers = {}  # layer_idx -> DynamicMLP
     
     def send_large_data(self, conn, data):
         pickled = pickle.dumps(data)
@@ -74,10 +91,10 @@ class Worker:
                     else:
                         break
                     
-                if task['cmd'] == 'LOAD_SHARDS':
-                    self.load_shards(task['shards'])
+                if task['cmd'] == 'CONFIGURE_MLP':
+                    self.configure_mlp(task)
                 elif task['cmd'] == 'COMPUTE':
-                    result = self.compute_layer(task)
+                    result = self.compute_mlp(task)
                     self.send_large_data(self.connection, result)
             except ConnectionError as e:
                 print(f">>> Connection error: {e}, reconnecting...")
@@ -95,68 +112,35 @@ class Worker:
                 traceback.print_exc()
                 break
     
-    def load_shards(self, shards):
-        print(f">>> Loading {len(shards)} shards...")
-        # Clear existing shards before loading new ones
-        import gc
-        self.shards = {}
-        gc.collect()
+    def configure_mlp(self, config):
+        """Configure MLP layers with specified sizes"""
+        layers_config = config['layers']  # {layer_idx: {'input_size': X, 'hidden_size': Y}}
         
-        for shard in shards:
-            # Detach tensors to prevent gradient tracking and reduce memory
-            detached_shard = {'layer': shard['layer']}
-            for key, value in shard.items():
-                if key != 'layer' and value is not None:
-                    if isinstance(value, torch.Tensor):
-                        detached_shard[key] = value.detach().clone()
-                    else:
-                        detached_shard[key] = value
-                elif key != 'layer':
-                    detached_shard[key] = None
-            self.shards[shard['layer']] = detached_shard
+        print(f">>> Configuring {len(layers_config)} MLP layers...")
+        for layer_idx, sizes in layers_config.items():
+            input_size = sizes['input_size']
+            hidden_size = sizes['hidden_size']
+            self.mlp_layers[layer_idx] = DynamicMLP(input_size, hidden_size)
+            print(f">>>   Layer {layer_idx}: {input_size} -> {hidden_size} -> {input_size}")
         
-        gc.collect()
-        print(f">>> Worker {self.worker_id} ready!")
+        print(f">>> Worker {self.worker_id} configured and ready!")
     
-    def compute_layer(self, task):
+    def compute_mlp(self, task):
+        """Compute MLP forward pass"""
         layer_idx = task['layer']
-        x_full = task['input'].detach()
-        x_chunk = task['input_chunk'].detach() if 'input_chunk' in task else x_full
-        shard = self.shards[layer_idx]
+        x = task['input'].detach()
+        
+        if layer_idx not in self.mlp_layers:
+            raise ValueError(f"Layer {layer_idx} not configured")
         
         with torch.no_grad():
-            # Return ONLY the partial result for THIS worker's weight shard
-            # The server will combine all partial results appropriately
-            
-            partial_results = []
-            
-            for op in shard['operations']:
-                weight = op['weight']
-                bias = op['bias']
-                parallel_type = op['parallel_type']
-                
-                # Choose the appropriate input based on parallelism type
-                if parallel_type == 'column':
-                    # Column-parallel: use full input
-                    x = x_full
-                else:
-                    # Row-parallel: use chunked input
-                    x = x_chunk
-                
-                # Compute partial result: x @ weight.T + bias
-                partial = torch.matmul(x, weight.T)
-                
-                if bias is not None:
-                    partial = partial + bias
-                
-                partial_results.append({
-                    'output': partial.detach(),
-                    'parallel_type': parallel_type,
-                    'name': op['name']
-                })
-            
-            # Return all partial results from this worker
-            return partial_results
+            output = self.mlp_layers[layer_idx](x)
+        
+        return {
+            'layer': layer_idx,
+            'output': output.detach()
+        }
+
 
 if __name__ == "__main__":
     import sys

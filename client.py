@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import socket
 import pickle
 import sys
@@ -8,25 +7,47 @@ class InferenceClient:
         self.server_host = server_host
         self.server_port = server_port
     
-    def infer(self, text):
+    def recv_large_data(self, conn):
+        """Receive size-prefixed data matching server protocol"""
+        # First read 8 bytes for size
+        size_bytes = b''
+        while len(size_bytes) < 8:
+            chunk = conn.recv(8 - len(size_bytes))
+            if not chunk:
+                return None
+            size_bytes += chunk
+        
+        size = int.from_bytes(size_bytes, 'big')
+        
+        # Then read the actual data
+        data = b''
+        while len(data) < size:
+            chunk = conn.recv(min(4096, size - len(data)))
+            if not chunk:
+                return None
+            data += chunk
+        
+        return pickle.loads(data)
+    
+    def infer(self, text, max_tokens=20):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.connect((self.server_host, self.server_port))
         
-        sock.send(f"INFERENCE:{text}".encode())
+        # Send inference request with max_tokens
+        sock.send(f"INFERENCE:{max_tokens}:{text}".encode())
         
-        size_bytes = b''
-        while len(size_bytes) < 8:
-            chunk = sock.recv(8 - len(size_bytes))
-            if not chunk:
-                break
-            size_bytes += chunk
+        # Try to receive - first check if it's an error (plain text)
+        first_bytes = sock.recv(8)
         
-        if len(size_bytes) < 8:
-            print("Error: Failed to receive data size")
+        if first_bytes.startswith(b"ERROR:"):
+            # Read the rest of the error
+            rest = sock.recv(1024)
+            error_msg = (first_bytes + rest).decode()
             sock.close()
-            return None
+            raise RuntimeError(f"Server error: {error_msg}")
         
-        size = int.from_bytes(size_bytes, 'big')
+        # Otherwise it's size-prefixed data
+        size = int.from_bytes(first_bytes, 'big')
         data = b''
         while len(data) < size:
             chunk = sock.recv(min(4096, size - len(data)))
@@ -34,23 +55,20 @@ class InferenceClient:
                 break
             data += chunk
         
-        result = pickle.loads(data)
         sock.close()
         
+        result = pickle.loads(data)
         return result
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python client.py <text>")
-        print('Example: python client.py "Once upon a time"')
-        sys.exit(1)
-    
-    text = " ".join(sys.argv[1:])
+    text = sys.argv[1] if len(sys.argv) > 1 else "Hello world"
+    max_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else 20
     
     client = InferenceClient()
-    print(f">>> Sending: {text}")
-    result = client.infer(text)
+    print(f">>> Sending inference request: {text}")
+    print(f">>> Max tokens: {max_tokens}")
     
-    if result:
-        print(f"\n>>> Input: {result['input']}")
-        print(f">>> Generated: {result['generated']}")
+    result = client.infer(text, max_tokens=max_tokens)
+    
+    print(f"\n>>> Input: {result['input']}")
+    print(f">>> Generated: {result['generated']}")

@@ -1,0 +1,191 @@
+# SKYNODE - Distributed Neural Network Node
+import socket
+import pickle
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Perceptron(nn.Module):
+    """Single perceptron unit with swish activation"""
+    def __init__(self, input_size):
+        super().__init__()
+        self.up = nn.Linear(input_size, 1, bias=False)
+        self.gate = nn.Linear(input_size, 1, bias=False)
+        self.down = nn.Linear(1, input_size, bias=False)
+    
+    def forward(self, x):
+        # SwiGLU for single neuron: up(x) * swish(gate(x))
+        up_out = self.up(x)
+        gate_out = self.gate(x)
+        hidden = up_out * F.silu(gate_out)
+        return self.down(hidden)
+
+class PerceptronBank(nn.Module):
+    """Bank of perceptrons - can hold 1 or many neurons"""
+    def __init__(self, input_size, num_neurons):
+        super().__init__()
+        self.input_size = input_size
+        self.num_neurons = num_neurons
+        # Up/gate/down projections for all neurons at once
+        self.up_proj = nn.Linear(input_size, num_neurons, bias=False)
+        self.gate_proj = nn.Linear(input_size, num_neurons, bias=False)
+        self.down_proj = nn.Linear(num_neurons, input_size, bias=False)
+    
+    def forward(self, x):
+        # SwiGLU: up_proj(x) * swish(gate_proj(x))
+        up = self.up_proj(x)
+        gate = self.gate_proj(x)
+        hidden = up * F.silu(gate)
+        return self.down_proj(hidden)
+
+class SkyNode:
+    """
+    SkyNode - A distributed compute node in the SkyNet cluster.
+    
+    Architecture:
+    - Each node belongs to a Cluster ID
+    - All nodes with the same Cluster ID form a single MLP layer
+    - Each node can have 1 or many perceptrons (neurons)
+    - Nodes in the same cluster aggregate their outputs
+    """
+    def __init__(self, server_host='localhost', server_port=6000, node_id=0):
+        self.server_host = server_host
+        self.server_port = server_port
+        self.node_id = node_id
+        self.cluster_id = None  # Will be assigned by server
+        self.perceptron_bank = None  # PerceptronBank for this node
+        self.layer_banks = {}  # layer_idx -> PerceptronBank
+    
+    def send_large_data(self, conn, data):
+        pickled = pickle.dumps(data)
+        size = len(pickled)
+        conn.send(size.to_bytes(8, 'big'))
+        conn.sendall(pickled)
+    
+    def recv_large_data(self, conn):
+        size_bytes = b''
+        while len(size_bytes) < 8:
+            chunk = conn.recv(8 - len(size_bytes))
+            if not chunk:
+                return None
+            size_bytes += chunk
+        
+        size = int.from_bytes(size_bytes, 'big')
+        data = b''
+        while len(data) < size:
+            chunk = conn.recv(min(size - len(data), 1048576))
+            if not chunk:
+                raise ConnectionError(f"Connection closed")
+            data += chunk
+        return pickle.loads(data)
+        
+    def register(self):
+        import time
+        max_retries = 10
+        retry_delay = 2
+        
+        for attempt in range(max_retries):
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.connect((self.server_host, self.server_port))
+                sock.send(b"REGISTER_NODE")
+                
+                response = sock.recv(1024).decode()
+                if response == "OK":
+                    print(f">>> SkyNode {self.node_id} registered")
+                    self.connection = sock
+                    return True
+                return False
+            except ConnectionRefusedError:
+                print(f">>> Connection refused, retrying in {retry_delay}s... ({attempt+1}/{max_retries})")
+                time.sleep(retry_delay)
+            except Exception as e:
+                print(f">>> Connection error: {e}")
+                return False
+        
+        print(f">>> Failed to connect after {max_retries} attempts")
+        return False
+    
+    def wait_for_work(self):
+        print(f">>> SkyNode {self.node_id} waiting...")
+        while True:
+            try:
+                task = self.recv_large_data(self.connection)
+                if not task:
+                    print(f">>> Connection closed, reconnecting...")
+                    self.connection.close()
+                    if self.register():
+                        continue
+                    else:
+                        break
+                    
+                if task['cmd'] == 'CONFIGURE_NODE':
+                    self.configure_node(task)
+                elif task['cmd'] == 'COMPUTE':
+                    result = self.compute(task)
+                    self.send_large_data(self.connection, result)
+            except ConnectionError as e:
+                print(f">>> Connection error: {e}, reconnecting...")
+                try:
+                    self.connection.close()
+                except:
+                    pass
+                if self.register():
+                    continue
+                else:
+                    break
+            except Exception as e:
+                print(f">>> Error: {e}")
+                import traceback
+                traceback.print_exc()
+                break
+    
+    def configure_node(self, config):
+        """Configure this node with cluster assignment and perceptron count"""
+        self.cluster_id = config['cluster_id']
+        num_neurons = config['num_neurons']
+        input_size = config['input_size']
+        layers_config = config.get('layers', {})
+        
+        print(f">>> SkyNode {self.node_id} assigned to Cluster {self.cluster_id}")
+        print(f">>> Creating {num_neurons} perceptron(s) per layer...")
+        
+        # Create perceptron banks for each layer
+        for layer_idx, layer_config in layers_config.items():
+            layer_input_size = layer_config.get('input_size', input_size)
+            layer_neurons = layer_config.get('num_neurons', num_neurons)
+            self.layer_banks[layer_idx] = PerceptronBank(layer_input_size, layer_neurons)
+            print(f">>>   Layer {layer_idx}: {layer_neurons} neurons (input: {layer_input_size})")
+        
+        print(f">>> SkyNode {self.node_id} ready! (Cluster {self.cluster_id})")
+    
+    def compute(self, task):
+        """Compute forward pass through this node's perceptrons"""
+        layer_idx = task['layer']
+        cluster_id = task.get('cluster_id', self.cluster_id)
+        x = task['input'].detach()
+        
+        # Only compute if this task is for our cluster
+        if cluster_id != self.cluster_id:
+            return {'layer': layer_idx, 'output': None, 'cluster_id': self.cluster_id}
+        
+        if layer_idx not in self.layer_banks:
+            raise ValueError(f"Layer {layer_idx} not configured on this node")
+        
+        with torch.no_grad():
+            output = self.layer_banks[layer_idx](x)
+        
+        return {
+            'layer': layer_idx,
+            'output': output.detach(),
+            'cluster_id': self.cluster_id,
+            'node_id': self.node_id
+        }
+
+
+if __name__ == "__main__":
+    import sys
+    node_id = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    node = SkyNode(node_id=node_id)
+    if node.register():
+        node.wait_for_work()
