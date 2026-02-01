@@ -121,6 +121,8 @@ class SkyNode:
                     
                 if task['cmd'] == 'CONFIGURE_NODE':
                     self.configure_node(task)
+                elif task['cmd'] == 'LOAD_WEIGHTS':
+                    self.load_weights(task)
                 elif task['cmd'] == 'COMPUTE':
                     result = self.compute(task)
                     self.send_large_data(self.connection, result)
@@ -158,6 +160,43 @@ class SkyNode:
             print(f">>>   Layer {layer_idx}: {layer_neurons} neurons (input: {layer_input_size})")
         
         print(f">>> SkyNode {self.node_id} ready! (Cluster {self.cluster_id})")
+    
+    def load_weights(self, task):
+        """Load pretrained weights into a layer's PerceptronBank"""
+        layer_idx = task['layer_idx']
+        weights = task['weights']
+        
+        if layer_idx not in self.layer_banks:
+            print(f">>> ERROR: Layer {layer_idx} not configured")
+            return
+        
+        bank = self.layer_banks[layer_idx]
+        
+        # Verify shapes match
+        expected_shapes = {
+            'up_proj': bank.up_proj.weight.shape,
+            'gate_proj': bank.gate_proj.weight.shape,
+            'down_proj': bank.down_proj.weight.shape
+        }
+        
+        for name, expected in expected_shapes.items():
+            received = weights[name].shape
+            if received != expected:
+                print(f">>> ERROR: Shape mismatch for {name}: expected {expected}, got {received}")
+                return
+        
+        # Load the weight slices into the PerceptronBank
+        with torch.no_grad():
+            bank.up_proj.weight.data.copy_(weights['up_proj'])
+            bank.gate_proj.weight.data.copy_(weights['gate_proj'])
+            bank.down_proj.weight.data.copy_(weights['down_proj'])
+        
+        # Verify weights were loaded (check they're not all zeros)
+        up_mean = bank.up_proj.weight.data.abs().mean().item()
+        gate_mean = bank.gate_proj.weight.data.abs().mean().item()
+        down_mean = bank.down_proj.weight.data.abs().mean().item()
+        
+        print(f">>> Layer {layer_idx}: Loaded {weights['up_proj'].shape[0]} neurons (mean abs: up={up_mean:.4f}, gate={gate_mean:.4f}, down={down_mean:.4f})")
     
     def compute(self, task):
         """Compute forward pass through this node's perceptrons"""

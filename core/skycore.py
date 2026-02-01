@@ -12,7 +12,7 @@ from core.logger import SkyLog
 
 class SkyNet:
     def __init__(self, host='localhost', port=6000):
-        self.modelname = "HuggingFaceTB/SmolLM2-135M-Instruct"
+        self.modelname = "Qwen/Qwen2.5-0.5B"
         self.host = host
         self.port = port
         self.tokenizer = None
@@ -118,6 +118,34 @@ class SkyNet:
                     hidden_size = module.out_features
                     return input_size, hidden_size
         raise ValueError("Could not determine MLP dimensions")
+    
+    def extract_mlp_weights(self, layer):
+        """Extract MLP weights (up_proj, gate_proj, down_proj) from a transformer layer"""
+        weights = {}
+        
+        for name, module in layer.named_modules():
+            if isinstance(module, torch.nn.Linear):
+                # Qwen2.5/LLaMA style: up_proj, gate_proj, down_proj
+                if 'up_proj' in name:
+                    weights['up_proj'] = module.weight.data.clone()
+                elif 'gate_proj' in name:
+                    weights['gate_proj'] = module.weight.data.clone()
+                elif 'down_proj' in name:
+                    weights['down_proj'] = module.weight.data.clone()
+                # GPT-2 style: c_fc (expansion), c_proj (projection)
+                elif 'c_fc' in name:
+                    weights['up_proj'] = module.weight.data.clone()
+                elif 'c_proj' in name:
+                    weights['down_proj'] = module.weight.data.clone()
+        
+        if 'up_proj' not in weights or 'down_proj' not in weights:
+            raise ValueError(f"Could not extract MLP weights from layer")
+        
+        # For GPT-2, it doesn't have gate_proj, so we'll use up_proj as gate_proj
+        if 'gate_proj' not in weights:
+            weights['gate_proj'] = weights['up_proj'].clone()
+        
+        return weights
 
     def skysplit(self):
         """Configure distributed MLP processing across nodes organized into clusters.
@@ -200,8 +228,44 @@ class SkyNet:
         for node_id in range(effective_nodes, num_nodes):
             self.logger.info(f"  [-] Node {node_id}: idle (insufficient neurons)")
         
+        # Now distribute the actual pretrained weights to each node
+        self.logger.info("Distributing pretrained weights to nodes...")
+        
+        for layer_idx in range(num_layers):
+            layer = layers[layer_idx]
+            mlp_weights = self.extract_mlp_weights(layer)
+            
+            # Slice weights across nodes
+            neuron_offset = 0
+            for node_id in range(effective_nodes):
+                conn = self.nodes[node_id]
+                node_neurons = neurons_per_node + (1 if node_id < remainder else 0)
+                
+                # Slice the weights for this node's neurons
+                # up_proj and gate_proj: slice output dimension (neurons)
+                # down_proj: slice input dimension (neurons)
+                weight_slice = {
+                    'up_proj': mlp_weights['up_proj'][neuron_offset:neuron_offset+node_neurons, :].clone(),
+                    'gate_proj': mlp_weights['gate_proj'][neuron_offset:neuron_offset+node_neurons, :].clone(),
+                    'down_proj': mlp_weights['down_proj'][:, neuron_offset:neuron_offset+node_neurons].clone()
+                }
+                
+                # Send weights to node
+                weights_msg = {
+                    'cmd': 'LOAD_WEIGHTS',
+                    'layer_idx': layer_idx,
+                    'weights': weight_slice
+                }
+                
+                self.send_large_data(conn, weights_msg)
+                neuron_offset += node_neurons
+            
+            if (layer_idx + 1) % 5 == 0 or layer_idx == num_layers - 1:
+                self.logger.info(f"  Weights distributed for layers 0-{layer_idx}")
+        
         self.model_ready = True
         self.logger.info(f"✓ Cluster configuration complete")
+        self.logger.info(f"✓ All pretrained weights distributed")
         self.logger.info(f"  Cluster 0: {len(self.clusters[0])} nodes, {hidden_size} total neurons")
     
     def process_layer_with_distributed_mlp(self, layer_idx, hidden_states, attention_mask=None, position_ids=None):
@@ -222,41 +286,22 @@ class SkyNet:
                 hidden_states = layer.ln_1(hidden_states)
             
             # Compute attention with proper arguments
-            if hasattr(layer, 'self_attn'):  # LLaMA/Mistral style
-                # Prepare position embeddings if needed
-                if self.model_type == 'causal' and hasattr(self.model, 'model'):
-                    if hasattr(self.model.model, 'rotary_emb'):
-                        # Generate position IDs if not provided
-                        if position_ids is None:
-                            batch_size, seq_len = hidden_states.shape[:2]
-                            position_ids = torch.arange(seq_len, dtype=torch.long, device=hidden_states.device)
-                            position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
-                        
-                        # Get rotary embeddings
-                        cos, sin = self.model.model.rotary_emb(hidden_states, position_ids)
-                        position_embeddings = (cos, sin)
-                    else:
-                        position_embeddings = None
-                    
-                    # Generate attention mask if not provided
-                    if attention_mask is None:
-                        batch_size, seq_len = hidden_states.shape[:2]
-                        attention_mask = torch.ones((batch_size, seq_len), device=hidden_states.device)
-                    
-                    # Call attention with all required arguments
-                    if position_embeddings is not None:
-                        attn_output = layer.self_attn(
-                            hidden_states,
-                            attention_mask=attention_mask,
-                            position_embeddings=position_embeddings
-                        )[0]
-                    else:
-                        attn_output = layer.self_attn(
-                            hidden_states,
-                            attention_mask=attention_mask
-                        )[0]
+            if hasattr(layer, 'self_attn'):  # LLaMA/Qwen style
+                # Compute position embeddings once per layer
+                if hasattr(self.model.model, 'rotary_emb'):
+                    # Get rotary embeddings - pass hidden_states and position_ids tensor
+                    cos, sin = self.model.model.rotary_emb(hidden_states, position_ids)
+                    position_embeddings = (cos, sin)
                 else:
-                    attn_output = layer.self_attn(hidden_states)[0]
+                    position_embeddings = None
+                
+                # Call attention
+                attn_output = layer.self_attn(
+                    hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    position_embeddings=position_embeddings
+                )[0]
                     
             elif hasattr(layer, 'attn'):  # GPT-2 style
                 attn_output = layer.attn(hidden_states)[0]
@@ -329,9 +374,10 @@ class SkyNet:
             else:
                 hidden_states = input_ids
             
-            # Create attention mask
+            # Create attention mask (causal mask for autoregressive generation)
             batch_size, seq_len = input_ids.shape
-            attention_mask = torch.ones((batch_size, seq_len), device=input_ids.device)
+            # Don't pass attention_mask - let the model handle causal masking internally
+            attention_mask = None
             
             # Generate position IDs
             position_ids = torch.arange(seq_len, dtype=torch.long, device=input_ids.device)
