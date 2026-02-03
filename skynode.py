@@ -71,13 +71,29 @@ class SkyNode:
             size_bytes += chunk
         
         size = int.from_bytes(size_bytes, 'big')
+        
+        # Sanity check - reject suspiciously large sizes (> 500MB)
+        if size > 500 * 1024 * 1024:
+            raise ValueError(f"Received suspicious size: {size} bytes (raw: {size_bytes.hex()})")
+        
+        # Also check for zero or negative-looking sizes
+        if size == 0:
+            raise ValueError(f"Received zero size (raw: {size_bytes.hex()})")
+        
         data = b''
         while len(data) < size:
-            chunk = conn.recv(min(size - len(data), 1048576))
+            remaining = size - len(data)
+            chunk = conn.recv(min(remaining, 1048576))
             if not chunk:
-                raise ConnectionError(f"Connection closed")
+                raise ConnectionError(f"Connection closed while receiving (got {len(data)}/{size} bytes)")
             data += chunk
-        return pickle.loads(data)
+        
+        try:
+            return pickle.loads(data)
+        except Exception as e:
+            # Debug: show first bytes of received data
+            preview = data[:50].hex() if len(data) >= 50 else data.hex()
+            raise ValueError(f"Pickle failed (size={size}, preview={preview}): {e}")
         
     def register(self):
         import time
@@ -90,7 +106,9 @@ class SkyNode:
                 sock.connect((self.server_host, self.server_port))
                 sock.send(b"REGISTER_NODE")
                 
-                response = sock.recv(1024).decode()
+                # Only receive the exact "OK" response (2 bytes) to avoid
+                # consuming data from subsequent messages
+                response = sock.recv(2).decode()
                 if response == "OK":
                     print(f">>> SkyNode {self.node_id} registered")
                     self.connection = sock

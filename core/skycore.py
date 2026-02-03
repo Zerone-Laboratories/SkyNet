@@ -67,14 +67,16 @@ class SkyNet:
         try:
             serialized = pickle.dumps(data)
             size = len(serialized)
-            conn.sendall(size.to_bytes(8, 'big'))
-            conn.sendall(serialized)
+            # Combine into single send to prevent interleaving
+            message = size.to_bytes(8, 'big') + serialized
+            conn.sendall(message)
             return True
         except Exception as e:
             self.logger.error(f"Send failed: {e}")
             return False
     
     def recv_large_data(self, conn):
+        """Receive large data - uses blocking mode"""
         try:
             size_bytes = b''
             while len(size_bytes) < 8:
@@ -271,6 +273,15 @@ class SkyNet:
     def process_layer_with_distributed_mlp(self, layer_idx, hidden_states, attention_mask=None, position_ids=None):
         """Process one transformer layer with distributed MLP"""
         self.logger.info(f"Processing layer {layer_idx}...")
+        
+        # Notify API server if available
+        if hasattr(self, 'api_server') and self.api_server:
+            layers = self.get_model_layers()
+            self.api_server.update_processing_status(
+                active=True, 
+                layer=layer_idx, 
+                total_layers=len(layers)
+            )
         
         # Step 1: Compute attention locally on server
         layers = self.get_model_layers()

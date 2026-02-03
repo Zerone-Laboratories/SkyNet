@@ -1,19 +1,34 @@
 # DEMO SERVER
 import socket
 import sys
+import threading
 from core.skycore import SkyNet
+from api_server import SkyNetAPI
 
 class SkyServer(SkyNet):
-    def __init__(self, host='0.0.0.0', port=6000):
+    def __init__(self, host='0.0.0.0', port=6000, api_port=5000):
         super().__init__(host, port)
+        self.api_port = api_port
+        self.api_server = None
         self.logger.info("Zerone Laboratories\nSkyNet")
         self.logger.info(f"Initializing SkyServer on {host}:{port}")
+        self.logger.info(f"Web API will be available on port {api_port}")
     
 
+    
+    def start_api_server(self):
+        """Start the web API server in a separate thread"""
+        self.api_server = SkyNetAPI(self, api_port=self.api_port)
+        api_thread = threading.Thread(target=self.api_server.start, daemon=True)
+        api_thread.start()
+        self.logger.info(f"✓ Web API server started on port {self.api_port}")
     
     def start(self):
         self.logger.info("Loading model...")
         self.load_model()
+        
+        # Start the web API server
+        self.start_api_server()
         
         self.logger.info("Waiting for SkyNodes to connect...")
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -21,6 +36,7 @@ class SkyServer(SkyNet):
         sock.bind((self.host, self.port))
         sock.listen(10)
         self.logger.info(f"✓ Listening on {self.host}:{self.port}")
+        self.logger.info(f"✓ Web API available at http://localhost:{self.api_port}/api/status")
         
         try:
             while True:
@@ -69,14 +85,27 @@ class SkyServer(SkyNet):
                     self.logger.info(f">>> Inference request: '{text[:50]}...' (max_tokens={max_tokens})")
                     
                     try:
+                        # Update API processing status
+                        if self.api_server:
+                            self.api_server.update_processing_status(active=True)
+                        
                         result = self.run_inference(text, max_tokens=max_tokens)
                         self.send_large_data(conn, result)
                         self.logger.info("✓ Inference complete")
+                        
+                        # Mark processing complete
+                        if self.api_server:
+                            self.api_server.update_processing_status(active=False)
+                            
                     except Exception as e:
                         import traceback
                         self.logger.error(f"Inference failed: {e}")
                         self.logger.error(traceback.format_exc())
                         conn.send(b"ERROR:INFERENCE_FAILED")
+                        
+                        # Mark processing failed
+                        if self.api_server:
+                            self.api_server.update_processing_status(active=False)
                     
                     conn.close()
                 
