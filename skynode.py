@@ -48,7 +48,7 @@ class SkyNode:
     - Each node can have 1 or many perceptrons (neurons)
     - Nodes in the same cluster aggregate their outputs
     """
-    def __init__(self, server_host='localhost', server_port=None, node_id=0):
+    def __init__(self, server_host='http://35.184.98.47', server_port=3001, node_id=0):
         self.server_host = server_host
         self.server_port = server_port  # None = use default port (443 for https, 80 for http)
         self.node_id = node_id

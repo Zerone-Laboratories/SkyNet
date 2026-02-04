@@ -44,7 +44,16 @@ class SkyServer(SkyNet):
         try:
             while True:
                 conn, addr = sock.accept()
-                data = conn.recv(1024).decode()
+                try:
+                    data = conn.recv(1024).decode()
+                except UnicodeDecodeError:
+                    self.logger.warning(f"Invalid data from {addr} (non-UTF8), closing connection")
+                    conn.close()
+                    continue
+                except Exception as e:
+                    self.logger.warning(f"Error receiving from {addr}: {e}")
+                    conn.close()
+                    continue
                 
                 if data == "REGISTER_NODE":
                     self.nodes.append(conn)
@@ -85,6 +94,30 @@ class SkyServer(SkyNet):
                         self.rebalance_timer.start()
                     elif not self.model_ready:
                         self.logger.info(f"Waiting for minimum 4 nodes ({node_count}/4)")
+                
+                elif data == "INIT_WEIGHTS":
+                    if len(self.nodes) < 4:
+                        self.logger.error("Cannot init weights - not enough nodes")
+                        conn.send(b"ERROR:NOT_ENOUGH_NODES")
+                        conn.close()
+                        continue
+                    
+                    if not self.nodes_configured:
+                        self.logger.error("Cannot init weights - nodes not configured")
+                        conn.send(b"ERROR:NODES_NOT_CONFIGURED")
+                        conn.close()
+                        continue
+                    
+                    if self.weights_distributed:
+                        self.logger.info("Weights already distributed")
+                        conn.send(b"OK:ALREADY_DONE")
+                        conn.close()
+                        continue
+                    
+                    self.logger.info("Distributing weights to nodes (triggered by client)...")
+                    self.distribute_weights()
+                    conn.send(b"OK")
+                    conn.close()
                 
                 elif data.startswith("INFERENCE:"):
                     if not self.model_ready:
