@@ -1,6 +1,8 @@
 import socket
 import pickle
 import torch
+import threading
+import time
 from transformers import (
     AutoTokenizer,
     AutoConfig,
@@ -25,6 +27,23 @@ class SkyNet:
         self.current_node_count = 0
         self.logger = SkyLog()
         self.mlp_configs = {}  # layer_idx -> MLP configuration
+        
+        # Health monitoring
+        self.node_health = {}  # node_id -> {'last_seen': timestamp, 'alive': bool}
+        self.health_check_interval = 5  # seconds
+        self.health_timeout = 10  # seconds before marking node dead
+        self.health_thread = None
+        self.running = True
+        
+        # Inference control
+        self.inference_active = False
+        self.inference_lock = threading.Lock()
+        self.inference_cancelled = False
+        
+        # Configuration control
+        self.configuring_nodes = False  # True when distributing weights
+        self.rebalance_timer = None  # Timer for delayed rebalancing
+        self.rebalance_delay = 3  # Seconds to wait for network to stabilize
 
     def load_model(self):
         self.logger.info(f"Loading model: {self.modelname}")
@@ -62,6 +81,155 @@ class SkyNet:
         except Exception as e:
             self.logger.error(f"Failed to load model: {e}")
             raise
+    
+    def start_health_monitor(self):
+        """Start the background health monitoring thread"""
+        if self.health_thread is not None:
+            return
+        
+        def health_monitor():
+            while self.running:
+                try:
+                    # Skip health checks during active inference to avoid socket conflicts
+                    with self.inference_lock:
+                        if self.inference_active:
+                            time.sleep(1)
+                            continue
+                    self.check_all_nodes_health()
+                except Exception as e:
+                    self.logger.error(f"Health monitor error: {e}")
+                time.sleep(self.health_check_interval)
+        
+        self.health_thread = threading.Thread(target=health_monitor, daemon=True)
+        self.health_thread.start()
+        self.logger.info("✓ Health monitor started")
+    
+    def check_all_nodes_health(self):
+        """Check health of all connected nodes"""
+        # Don't check during inference or configuration
+        with self.inference_lock:
+            if self.inference_active:
+                return
+        
+        if self.configuring_nodes:
+            return
+        
+        dead_nodes = []
+        current_time = time.time()
+        
+        for node_id in range(len(self.nodes)):
+            if not self.ping_node(node_id):
+                # Node didn't respond
+                if node_id in self.node_health:
+                    last_seen = self.node_health[node_id].get('last_seen', 0)
+                    if current_time - last_seen > self.health_timeout:
+                        dead_nodes.append(node_id)
+                        self.node_health[node_id]['alive'] = False
+                else:
+                    # First time checking this node and it failed
+                    self.node_health[node_id] = {'last_seen': 0, 'alive': False}
+                    dead_nodes.append(node_id)
+            else:
+                # Node is alive
+                self.node_health[node_id] = {
+                    'last_seen': current_time,
+                    'alive': True
+                }
+        
+        # Handle dead nodes
+        if dead_nodes:
+            self.handle_dead_nodes(dead_nodes)
+    
+    def ping_node(self, node_id):
+        """Send a ping to a node and wait for pong"""
+        if node_id >= len(self.nodes):
+            return False
+        
+        conn = self.nodes[node_id]
+        if conn is None:
+            return False
+        
+        try:
+            # Set a short timeout for ping
+            conn.settimeout(2.0)
+            ping_msg = {'cmd': 'PING', 'timestamp': time.time()}
+            self.send_large_data(conn, ping_msg)
+            
+            response = self.recv_large_data(conn)
+            conn.settimeout(None)  # Reset timeout
+            
+            if response and response.get('cmd') == 'PONG':
+                return True
+            return False
+        except Exception as e:
+            try:
+                conn.settimeout(None)
+            except:
+                pass
+            return False
+    
+    def handle_dead_nodes(self, dead_node_ids):
+        """Handle dead nodes - cancel inference if active, schedule reinitialize"""
+        self.logger.warning(f"Dead nodes detected: {dead_node_ids}")
+        
+        # Cancel any active inference
+        with self.inference_lock:
+            if self.inference_active:
+                self.logger.warning("Cancelling active inference due to node failure")
+                self.inference_cancelled = True
+        
+        # Remove dead nodes
+        for node_id in sorted(dead_node_ids, reverse=True):
+            self.deregister_node_by_id(node_id)
+        
+        # Schedule delayed rebalance to let network stabilize
+        if self.rebalance_timer:
+            self.rebalance_timer.cancel()
+        
+        node_count = len(self.nodes)
+        self.logger.info(f"Scheduling rebalance in {self.rebalance_delay}s (current nodes: {node_count})")
+        
+        def delayed_rebalance(target_count):
+            current = len(self.nodes)
+            if current >= 4:
+                self.logger.info(f"Reinitializing cluster with {current} nodes...")
+                self.skysplit()
+                self.current_node_count = current
+            else:
+                self.model_ready = False
+                self.logger.warning(f"Not enough nodes ({current}/4) - waiting for more")
+        
+        self.rebalance_timer = threading.Timer(self.rebalance_delay, delayed_rebalance, args=[node_count])
+        self.rebalance_timer.daemon = True
+        self.rebalance_timer.start()
+    
+    def deregister_node_by_id(self, node_id):
+        """Remove a specific node from the cluster"""
+        if node_id >= len(self.nodes):
+            return
+        
+        self.logger.info(f"Deregistering node {node_id}")
+        
+        # Close connection
+        try:
+            conn = self.nodes[node_id]
+            if conn:
+                conn.close()
+        except:
+            pass
+        
+        # Remove from nodes list
+        self.nodes.pop(node_id)
+        
+        # Remove from health tracking
+        if node_id in self.node_health:
+            del self.node_health[node_id]
+        
+        # Update cluster assignments (will be rebuilt on skysplit)
+        self.clusters = {}
+        self.current_node_count = len(self.nodes)
+        
+        self.logger.info(f"Node {node_id} deregistered. Remaining nodes: {len(self.nodes)}")
     
     def send_large_data(self, conn, data):
         try:
@@ -157,118 +325,130 @@ class SkyNet:
         - Nodes in the same cluster share the MLP computation
         - Total neurons are split across nodes in the cluster
         """
-        self.logger.info("Configuring SkyNet cluster architecture...")
+        # Set configuring flag to prevent health checks during setup
+        self.configuring_nodes = True
+        self.model_ready = False
         
-        num_nodes = len(self.nodes)
-        if num_nodes == 0:
-            self.logger.error("No nodes available")
-            return
-        
-        layers = self.get_model_layers()
-        num_layers = len(layers)
-        
-        # Get MLP dimensions from first layer
-        input_size, hidden_size = self.get_mlp_dimensions(layers[0])
-        
-        self.logger.info(f"Model: {num_layers} layers, MLP: {input_size} -> {hidden_size}")
-        self.logger.info(f"Nodes available: {num_nodes}")
-        
-        # Validate: need at least as many nodes as we can distribute
-        # Each node gets at least 1 neuron
-        if num_nodes > hidden_size:
-            self.logger.warning(f"More nodes ({num_nodes}) than neurons ({hidden_size})")
-            self.logger.warning(f"Some nodes will be idle")
-            effective_nodes = hidden_size
-        else:
-            effective_nodes = num_nodes
-        
-        # Validate matrix math: hidden_size should be distributable
-        neurons_per_node = hidden_size // effective_nodes
-        remainder = hidden_size % effective_nodes
-        
-        if neurons_per_node == 0:
-            self.logger.error("Not enough neurons to distribute")
-            return
-        
-        self.logger.info(f"Distribution: {neurons_per_node} neurons/node (+{remainder} for some)")
-        
-        # Create cluster assignments
-        # All nodes belong to a single cluster (cluster 0) for MLP computation
-        # This can be extended to multiple clusters for pipeline parallelism
-        self.clusters = {0: []}
-        
-        # Configure each node
-        for node_id in range(effective_nodes):
-            conn = self.nodes[node_id]
+        try:
+            self.logger.info("Configuring SkyNet cluster architecture...")
             
-            # Calculate neurons for this node
-            node_neurons = neurons_per_node + (1 if node_id < remainder else 0)
+            num_nodes = len(self.nodes)
+            if num_nodes == 0:
+                self.logger.error("No nodes available")
+                return
             
-            # Assign to cluster 0
-            self.clusters[0].append((node_id, conn))
+            layers = self.get_model_layers()
+            num_layers = len(layers)
             
-            # Build layer configuration
-            layers_config = {}
-            for layer_idx in range(num_layers):
-                layers_config[layer_idx] = {
-                    'input_size': input_size,
-                    'num_neurons': node_neurons
-                }
+            # Get MLP dimensions from first layer
+            input_size, hidden_size = self.get_mlp_dimensions(layers[0])
             
-            config = {
-                'cmd': 'CONFIGURE_NODE',
-                'cluster_id': 0,
-                'num_neurons': node_neurons,
-                'input_size': input_size,
-                'layers': layers_config
-            }
+            self.logger.info(f"Model: {num_layers} layers, MLP: {input_size} -> {hidden_size}")
+            self.logger.info(f"Nodes available: {num_nodes}")
             
-            self.send_large_data(conn, config)
-            self.logger.info(f"  [+] Node {node_id} -> Cluster 0: {node_neurons} neurons")
-        
-        # Mark idle nodes if any
-        for node_id in range(effective_nodes, num_nodes):
-            self.logger.info(f"  [-] Node {node_id}: idle (insufficient neurons)")
-        
-        # Now distribute the actual pretrained weights to each node
-        self.logger.info("Distributing pretrained weights to nodes...")
-        
-        for layer_idx in range(num_layers):
-            layer = layers[layer_idx]
-            mlp_weights = self.extract_mlp_weights(layer)
+            # Validate: need at least as many nodes as we can distribute
+            # Each node gets at least 1 neuron
+            if num_nodes > hidden_size:
+                self.logger.warning(f"More nodes ({num_nodes}) than neurons ({hidden_size})")
+                self.logger.warning(f"Some nodes will be idle")
+                effective_nodes = hidden_size
+            else:
+                effective_nodes = num_nodes
             
-            # Slice weights across nodes
-            neuron_offset = 0
+            # Validate matrix math: hidden_size should be distributable
+            neurons_per_node = hidden_size // effective_nodes
+            remainder = hidden_size % effective_nodes
+            
+            if neurons_per_node == 0:
+                self.logger.error("Not enough neurons to distribute")
+                return
+            
+            self.logger.info(f"Distribution: {neurons_per_node} neurons/node (+{remainder} for some)")
+            
+            # Create cluster assignments
+            # All nodes belong to a single cluster (cluster 0) for MLP computation
+            # This can be extended to multiple clusters for pipeline parallelism
+            self.clusters = {0: []}
+            
+            # Configure each node
             for node_id in range(effective_nodes):
                 conn = self.nodes[node_id]
+                
+                # Calculate neurons for this node
                 node_neurons = neurons_per_node + (1 if node_id < remainder else 0)
                 
-                # Slice the weights for this node's neurons
-                # up_proj and gate_proj: slice output dimension (neurons)
-                # down_proj: slice input dimension (neurons)
-                weight_slice = {
-                    'up_proj': mlp_weights['up_proj'][neuron_offset:neuron_offset+node_neurons, :].clone(),
-                    'gate_proj': mlp_weights['gate_proj'][neuron_offset:neuron_offset+node_neurons, :].clone(),
-                    'down_proj': mlp_weights['down_proj'][:, neuron_offset:neuron_offset+node_neurons].clone()
+                # Assign to cluster 0
+                self.clusters[0].append((node_id, conn))
+                
+                # Build layer configuration
+                layers_config = {}
+                for layer_idx in range(num_layers):
+                    layers_config[layer_idx] = {
+                        'input_size': input_size,
+                        'num_neurons': node_neurons
+                    }
+                
+                config = {
+                    'cmd': 'CONFIGURE_NODE',
+                    'cluster_id': 0,
+                    'num_neurons': node_neurons,
+                    'input_size': input_size,
+                    'layers': layers_config
                 }
                 
-                # Send weights to node
-                weights_msg = {
-                    'cmd': 'LOAD_WEIGHTS',
-                    'layer_idx': layer_idx,
-                    'weights': weight_slice
-                }
-                
-                self.send_large_data(conn, weights_msg)
-                neuron_offset += node_neurons
+                self.send_large_data(conn, config)
+                self.logger.info(f"  [+] Node {node_id} -> Cluster 0: {node_neurons} neurons")
             
-            if (layer_idx + 1) % 5 == 0 or layer_idx == num_layers - 1:
-                self.logger.info(f"  Weights distributed for layers 0-{layer_idx}")
-        
-        self.model_ready = True
-        self.logger.info(f"✓ Cluster configuration complete")
-        self.logger.info(f"✓ All pretrained weights distributed")
-        self.logger.info(f"  Cluster 0: {len(self.clusters[0])} nodes, {hidden_size} total neurons")
+            # Mark idle nodes if any
+            for node_id in range(effective_nodes, num_nodes):
+                self.logger.info(f"  [-] Node {node_id}: idle (insufficient neurons)")
+            
+            # Now distribute the actual pretrained weights to each node
+            self.logger.info("Distributing pretrained weights to nodes...")
+            
+            for layer_idx in range(num_layers):
+                layer = layers[layer_idx]
+                mlp_weights = self.extract_mlp_weights(layer)
+                
+                # Slice weights across nodes
+                neuron_offset = 0
+                for node_id in range(effective_nodes):
+                    conn = self.nodes[node_id]
+                    node_neurons = neurons_per_node + (1 if node_id < remainder else 0)
+                    
+                    # Slice the weights for this node's neurons
+                    # up_proj and gate_proj: slice output dimension (neurons)
+                    # down_proj: slice input dimension (neurons)
+                    weight_slice = {
+                        'up_proj': mlp_weights['up_proj'][neuron_offset:neuron_offset+node_neurons, :].clone(),
+                        'gate_proj': mlp_weights['gate_proj'][neuron_offset:neuron_offset+node_neurons, :].clone(),
+                        'down_proj': mlp_weights['down_proj'][:, neuron_offset:neuron_offset+node_neurons].clone()
+                    }
+                    
+                    # Send weights to node
+                    weights_msg = {
+                        'cmd': 'LOAD_WEIGHTS',
+                        'layer_idx': layer_idx,
+                        'weights': weight_slice
+                    }
+                    
+                    self.send_large_data(conn, weights_msg)
+                    neuron_offset += node_neurons
+                
+                if (layer_idx + 1) % 5 == 0 or layer_idx == num_layers - 1:
+                    self.logger.info(f"  Weights distributed for layers 0-{layer_idx}")
+            
+            self.model_ready = True
+            self.logger.info(f"✓ Cluster configuration complete")
+            self.logger.info(f"✓ All pretrained weights distributed")
+            self.logger.info(f"  Cluster 0: {len(self.clusters[0])} nodes, {hidden_size} total neurons")
+        except Exception as e:
+            self.logger.error(f"Error during cluster configuration: {e}")
+            import traceback
+            self.logger.error(traceback.format_exc())
+        finally:
+            # Clear configuring flag
+            self.configuring_nodes = False
     
     def process_layer_with_distributed_mlp(self, layer_idx, hidden_states, attention_mask=None, position_ids=None):
         """Process one transformer layer with distributed MLP"""
@@ -344,15 +524,48 @@ class SkyNet:
         }
         
         # Send to all nodes in the cluster
+        failed_nodes = []
         for node_id, conn in cluster_nodes:
-            self.send_large_data(conn, task)
+            if not self.send_large_data(conn, task):
+                failed_nodes.append(node_id)
+                self.logger.error(f"Failed to send to node {node_id}")
+        
+        # Handle failed sends
+        if failed_nodes:
+            self.logger.warning(f"Node failures during send: {failed_nodes}")
+            self.handle_dead_nodes(failed_nodes)
+            return None  # Signal failure to caller
         
         # Step 3: Collect results from all nodes and aggregate
         mlp_outputs = []
         for node_id, conn in cluster_nodes:
-            result = self.recv_large_data(conn)
-            if result and result.get('output') is not None:
-                mlp_outputs.append(result['output'])
+            try:
+                conn.settimeout(30.0)  # 30 second timeout for compute
+                result = self.recv_large_data(conn)
+                conn.settimeout(None)
+                
+                if result and result.get('output') is not None:
+                    mlp_outputs.append(result['output'])
+                else:
+                    self.logger.error(f"Node {node_id} returned invalid result")
+                    failed_nodes.append(node_id)
+            except Exception as e:
+                self.logger.error(f"Failed to receive from node {node_id}: {e}")
+                failed_nodes.append(node_id)
+                try:
+                    conn.settimeout(None)
+                except:
+                    pass
+        
+        # Handle failed receives
+        if failed_nodes:
+            self.logger.warning(f"Node failures during receive: {failed_nodes}")
+            self.handle_dead_nodes(failed_nodes)
+            return None  # Signal failure to caller
+        
+        if len(mlp_outputs) != len(cluster_nodes):
+            self.logger.error(f"Missing outputs: got {len(mlp_outputs)}/{len(cluster_nodes)}")
+            return None
         
         # Sum all node outputs (each computed a slice of neurons)
         mlp_output = torch.sum(torch.stack(mlp_outputs), dim=0)
@@ -397,12 +610,22 @@ class SkyNet:
             # Process each layer sequentially
             layers = self.get_model_layers()
             for layer_idx in range(len(layers)):
+                # Check if inference was cancelled
+                if self.inference_cancelled:
+                    self.logger.warning("Inference cancelled, aborting forward pass")
+                    return None
+                
                 hidden_states = self.process_layer_with_distributed_mlp(
                     layer_idx, 
                     hidden_states,
                     attention_mask=attention_mask,
                     position_ids=position_ids
                 )
+                
+                # Check for layer processing failure
+                if hidden_states is None:
+                    self.logger.error(f"Layer {layer_idx} processing failed")
+                    return None
             
             # Final layer norm
             if hasattr(self.model, 'model') and hasattr(self.model.model, 'norm'):

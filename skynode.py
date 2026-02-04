@@ -144,6 +144,10 @@ class SkyNode:
                 elif task['cmd'] == 'COMPUTE':
                     result = self.compute(task)
                     self.send_large_data(self.connection, result)
+                elif task['cmd'] == 'PING':
+                    # Respond to health check
+                    pong = {'cmd': 'PONG', 'node_id': self.node_id, 'timestamp': task.get('timestamp')}
+                    self.send_large_data(self.connection, pong)
             except ConnectionError as e:
                 print(f">>> Connection error: {e}, reconnecting...")
                 try:
