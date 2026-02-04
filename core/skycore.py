@@ -3,6 +3,8 @@ import pickle
 import torch
 import threading
 import time
+import os
+from dotenv import load_dotenv
 from transformers import (
     AutoTokenizer,
     AutoConfig,
@@ -14,6 +16,9 @@ from core.logger import SkyLog
 
 class SkyNet:
     def __init__(self, host='localhost', port=6000):
+        # Load environment variables
+        load_dotenv()
+        
         self.modelname = "Qwen/Qwen2.5-0.5B"
         self.host = host
         self.port = port
@@ -24,6 +29,9 @@ class SkyNet:
         self.nodes = []  # All connected SkyNodes
         self.clusters = {}  # cluster_id -> list of (node_id, conn)
         self.model_ready = False
+        self.nodes_configured = False  # True when nodes have been configured (neurons initialized)
+        self.weights_distributed = False  # True when weights have been sent to nodes
+        self.auto_init_data = os.getenv('AUTO_INIT_DATA', 'true').lower() == 'true'
         self.current_node_count = 0
         self.logger = SkyLog()
         self.mlp_configs = {}  # layer_idx -> MLP configuration
@@ -324,10 +332,15 @@ class SkyNet:
         - Each transformer layer's MLP = 1 Cluster
         - Nodes in the same cluster share the MLP computation
         - Total neurons are split across nodes in the cluster
+        
+        Note: This only configures nodes (initializes neurons). Weight distribution
+        is controlled by AUTO_INIT_DATA env var or manual client trigger.
         """
         # Set configuring flag to prevent health checks during setup
         self.configuring_nodes = True
         self.model_ready = False
+        self.nodes_configured = False
+        self.weights_distributed = False
         
         try:
             self.logger.info("Configuring SkyNet cluster architecture...")
@@ -364,6 +377,12 @@ class SkyNet:
                 return
             
             self.logger.info(f"Distribution: {neurons_per_node} neurons/node (+{remainder} for some)")
+            
+            # Store distribution info for later weight distribution
+            self._effective_nodes = effective_nodes
+            self._neurons_per_node = neurons_per_node
+            self._remainder = remainder
+            self._hidden_size = hidden_size
             
             # Create cluster assignments
             # All nodes belong to a single cluster (cluster 0) for MLP computation
@@ -403,7 +422,47 @@ class SkyNet:
             for node_id in range(effective_nodes, num_nodes):
                 self.logger.info(f"  [-] Node {node_id}: idle (insufficient neurons)")
             
-            # Now distribute the actual pretrained weights to each node
+            self.nodes_configured = True
+            self.logger.info(f"✓ Cluster configuration complete")
+            self.logger.info(f"  Cluster 0: {len(self.clusters[0])} nodes, {hidden_size} total neurons")
+            
+            # Check if we should auto-distribute weights
+            if self.auto_init_data:
+                self.logger.info("AUTO_INIT_DATA=true, distributing weights automatically...")
+                self.distribute_weights()
+            else:
+                self.logger.info("AUTO_INIT_DATA=false, waiting for 'python client.py --init-weights' to distribute weights")
+                
+        except Exception as e:
+            self.logger.error(f"Error during cluster configuration: {e}")
+            import traceback
+            self.logger.error(traceback.format_exc())
+        finally:
+            # Clear configuring flag
+            self.configuring_nodes = False
+    
+    def distribute_weights(self):
+        """Distribute pretrained weights to configured nodes.
+        
+        Called automatically if AUTO_INIT_DATA=true, or manually via client.py --init-weights
+        """
+        if not self.nodes_configured:
+            self.logger.error("Cannot distribute weights - nodes not configured")
+            return False
+        
+        if self.weights_distributed:
+            self.logger.info("Weights already distributed")
+            return True
+        
+        self.configuring_nodes = True
+        
+        try:
+            layers = self.get_model_layers()
+            num_layers = len(layers)
+            effective_nodes = self._effective_nodes
+            neurons_per_node = self._neurons_per_node
+            remainder = self._remainder
+            
             self.logger.info("Distributing pretrained weights to nodes...")
             
             for layer_idx in range(num_layers):
@@ -438,16 +497,17 @@ class SkyNet:
                 if (layer_idx + 1) % 5 == 0 or layer_idx == num_layers - 1:
                     self.logger.info(f"  Weights distributed for layers 0-{layer_idx}")
             
+            self.weights_distributed = True
             self.model_ready = True
-            self.logger.info(f"✓ Cluster configuration complete")
             self.logger.info(f"✓ All pretrained weights distributed")
-            self.logger.info(f"  Cluster 0: {len(self.clusters[0])} nodes, {hidden_size} total neurons")
+            return True
+            
         except Exception as e:
-            self.logger.error(f"Error during cluster configuration: {e}")
+            self.logger.error(f"Error during weight distribution: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
+            return False
         finally:
-            # Clear configuring flag
             self.configuring_nodes = False
     
     def process_layer_with_distributed_mlp(self, layer_idx, hidden_states, attention_mask=None, position_ids=None):
