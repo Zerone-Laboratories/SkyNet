@@ -48,9 +48,9 @@ class SkyNode:
     - Each node can have 1 or many perceptrons (neurons)
     - Nodes in the same cluster aggregate their outputs
     """
-    def __init__(self, server_host='localhost', server_port=6000, node_id=0):
+    def __init__(self, server_host='localhost', server_port=None, node_id=0):
         self.server_host = server_host
-        self.server_port = server_port
+        self.server_port = server_port  # None = use default port (443 for https, 80 for http)
         self.node_id = node_id
         self.cluster_id = None  # Will be assigned by server
         self.perceptron_bank = None  # PerceptronBank for this node
@@ -97,13 +97,30 @@ class SkyNode:
         
     def register(self):
         import time
+        from urllib.parse import urlparse
         max_retries = 10
         retry_delay = 2
+        
+        # Parse the server host URL
+        parsed = urlparse(self.server_host)
+        if parsed.scheme:
+            # URL format (e.g., https://example.com)
+            host = parsed.hostname
+            if self.server_port is not None:
+                port = self.server_port
+            elif parsed.port:
+                port = parsed.port
+            else:
+                port = 443 if parsed.scheme == 'https' else 80
+        else:
+            # Plain hostname/IP
+            host = self.server_host
+            port = self.server_port if self.server_port is not None else 6000
         
         for attempt in range(max_retries):
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.connect((self.server_host, self.server_port))
+                sock.connect((host, port))
                 sock.send(b"REGISTER_NODE")
                 
                 # Only receive the exact "OK" response (2 bytes) to avoid
