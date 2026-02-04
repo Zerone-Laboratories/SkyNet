@@ -1,9 +1,10 @@
 import socket
 import pickle
 import sys
+import argparse
 
 class InferenceClient:
-    def __init__(self, server_host='localhost', server_port=6000):
+    def __init__(self, server_host='localhost', server_port=3001):
         self.server_host = server_host
         self.server_port = server_port
     
@@ -28,6 +29,26 @@ class InferenceClient:
             data += chunk
         
         return pickle.loads(data)
+    
+    def init_weights(self):
+        """Trigger weight distribution on the server"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect((self.server_host, self.server_port))
+        
+        sock.send(b"INIT_WEIGHTS")
+        
+        response = sock.recv(1024).decode()
+        sock.close()
+        
+        if response.startswith("OK"):
+            if response == "OK:ALREADY_DONE":
+                print(">>> Weights were already distributed")
+            else:
+                print(">>> Weights distributed successfully")
+            return True
+        else:
+            print(f">>> Failed to init weights: {response}")
+            return False
     
     def infer(self, text, max_tokens=20):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -61,14 +82,31 @@ class InferenceClient:
         return result
 
 if __name__ == "__main__":
-    text = sys.argv[1] if len(sys.argv) > 1 else "Hello world"
-    max_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+    parser = argparse.ArgumentParser(description='SkyNet Inference Client')
+    parser.add_argument('--init-weights', action='store_true', 
+                        help='Trigger weight distribution to nodes')
+    parser.add_argument('--host', type=str, default='localhost',
+                        help='Server host (default: localhost)')
+    parser.add_argument('--port', type=int, default=3001,
+                        help='Server port (default: 3001)')
+    parser.add_argument('--max-tokens', type=int, default=20,
+                        help='Maximum tokens to generate (default: 20)')
+    parser.add_argument('text', nargs='?', default=None,
+                        help='Text prompt for inference')
     
-    client = InferenceClient()
-    print(f">>> Sending inference request: {text}")
-    print(f">>> Max tokens: {max_tokens}")
+    args = parser.parse_args()
     
-    result = client.infer(text, max_tokens=max_tokens)
+    client = InferenceClient(server_host=args.host, server_port=args.port)
     
-    print(f"\n>>> Input: {result['input']}")
-    print(f">>> Generated: {result['generated']}")
+    if args.init_weights:
+        client.init_weights()
+    elif args.text:
+        print(f">>> Sending inference request: {args.text}")
+        print(f">>> Max tokens: {args.max_tokens}")
+        
+        result = client.infer(args.text, max_tokens=args.max_tokens)
+        
+        print(f"\n>>> Input: {result['input']}")
+        print(f">>> Generated: {result['generated']}")
+    else:
+        parser.print_help()

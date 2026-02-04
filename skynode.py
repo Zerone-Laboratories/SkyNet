@@ -48,9 +48,9 @@ class SkyNode:
     - Each node can have 1 or many perceptrons (neurons)
     - Nodes in the same cluster aggregate their outputs
     """
-    def __init__(self, server_host='localhost', server_port=6000, node_id=0):
+    def __init__(self, server_host='http://35.184.98.47', server_port=3001, node_id=0):
         self.server_host = server_host
-        self.server_port = server_port
+        self.server_port = server_port  # None = use default port (443 for https, 80 for http)
         self.node_id = node_id
         self.cluster_id = None  # Will be assigned by server
         self.perceptron_bank = None  # PerceptronBank for this node
@@ -71,26 +71,61 @@ class SkyNode:
             size_bytes += chunk
         
         size = int.from_bytes(size_bytes, 'big')
+        
+        # Sanity check - reject suspiciously large sizes (> 500MB)
+        if size > 500 * 1024 * 1024:
+            raise ValueError(f"Received suspicious size: {size} bytes (raw: {size_bytes.hex()})")
+        
+        # Also check for zero or negative-looking sizes
+        if size == 0:
+            raise ValueError(f"Received zero size (raw: {size_bytes.hex()})")
+        
         data = b''
         while len(data) < size:
-            chunk = conn.recv(min(size - len(data), 1048576))
+            remaining = size - len(data)
+            chunk = conn.recv(min(remaining, 1048576))
             if not chunk:
-                raise ConnectionError(f"Connection closed")
+                raise ConnectionError(f"Connection closed while receiving (got {len(data)}/{size} bytes)")
             data += chunk
-        return pickle.loads(data)
+        
+        try:
+            return pickle.loads(data)
+        except Exception as e:
+            # Debug: show first bytes of received data
+            preview = data[:50].hex() if len(data) >= 50 else data.hex()
+            raise ValueError(f"Pickle failed (size={size}, preview={preview}): {e}")
         
     def register(self):
         import time
+        from urllib.parse import urlparse
         max_retries = 10
         retry_delay = 2
+        
+        # Parse the server host URL
+        parsed = urlparse(self.server_host)
+        if parsed.scheme:
+            # URL format (e.g., https://example.com)
+            host = parsed.hostname
+            if self.server_port is not None:
+                port = self.server_port
+            elif parsed.port:
+                port = parsed.port
+            else:
+                port = 443 if parsed.scheme == 'https' else 80
+        else:
+            # Plain hostname/IP
+            host = self.server_host
+            port = self.server_port if self.server_port is not None else 6000
         
         for attempt in range(max_retries):
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.connect((self.server_host, self.server_port))
+                sock.connect((host, port))
                 sock.send(b"REGISTER_NODE")
                 
-                response = sock.recv(1024).decode()
+                # Only receive the exact "OK" response (2 bytes) to avoid
+                # consuming data from subsequent messages
+                response = sock.recv(2).decode()
                 if response == "OK":
                     print(f">>> SkyNode {self.node_id} registered")
                     self.connection = sock
@@ -126,6 +161,10 @@ class SkyNode:
                 elif task['cmd'] == 'COMPUTE':
                     result = self.compute(task)
                     self.send_large_data(self.connection, result)
+                elif task['cmd'] == 'PING':
+                    # Respond to health check
+                    pong = {'cmd': 'PONG', 'node_id': self.node_id, 'timestamp': task.get('timestamp')}
+                    self.send_large_data(self.connection, pong)
             except ConnectionError as e:
                 print(f">>> Connection error: {e}, reconnecting...")
                 try:

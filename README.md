@@ -2,6 +2,11 @@
 
 A distributed inference framework for running large language models across multiple nodes using tensor parallelism.
 
+> NOTE FROM THE DEVELOPER
+
+Hi this project is a hobby project of mine, and its still highly in experimental stage.
+There are so many bugs to fix, and optimizations to do. So if you want to help out, please do !
+
 ## What is SkyNet?
 
 SkyNet splits the MLP (feed-forward) layers of transformer models across multiple worker nodes, enabling distributed inference. Each node computes a portion of the neurons, and results are aggregated on the server.
@@ -76,7 +81,12 @@ skynet/
 ├── core/
 │   ├── skycore.py     # Core logic (model loading, splitting, inference)
 │   └── logger.py      # Logging
+├── docs/              # Full documentation
 ```
+
+## Documentation
+
+- [docs/README.md](docs/README.md)
 
 ## Requirements
 
