@@ -6,7 +6,7 @@ from core.skycore import SkyNet
 from api_server import SkyNetAPI
 
 class SkyServer(SkyNet):
-    def __init__(self, host='0.0.0.0', port=6000, api_port=5000):
+    def __init__(self, host='0.0.0.0', port=3001, api_port=5000):
         super().__init__(host, port)
         self.api_port = api_port
         self.api_server = None
