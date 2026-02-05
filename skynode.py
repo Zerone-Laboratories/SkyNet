@@ -1,6 +1,7 @@
 # SKYNODE - Distributed Neural Network Node
 import socket
 import pickle
+import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -57,18 +58,40 @@ class SkyNode:
         self.layer_banks = {}  # layer_idx -> PerceptronBank
     
     def send_large_data(self, conn, data):
-        pickled = pickle.dumps(data)
+        pickled = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
         size = len(pickled)
-        conn.send(size.to_bytes(8, 'big'))
+        header = b'M' + size.to_bytes(8, 'big')
+        conn.send(header)
         conn.sendall(pickled)
     
     def recv_large_data(self, conn):
-        size_bytes = b''
-        while len(size_bytes) < 8:
-            chunk = conn.recv(8 - len(size_bytes))
-            if not chunk:
-                return None
-            size_bytes += chunk
+        msg_type = conn.recv(1)
+        if not msg_type:
+            return None
+
+        layer_idx = None
+        if msg_type == b'W':
+            layer_bytes = b''
+            while len(layer_bytes) < 4:
+                chunk = conn.recv(4 - len(layer_bytes))
+                if not chunk:
+                    return None
+                layer_bytes += chunk
+            layer_idx = int.from_bytes(layer_bytes, 'big')
+
+            size_bytes = b''
+            while len(size_bytes) < 8:
+                chunk = conn.recv(8 - len(size_bytes))
+                if not chunk:
+                    return None
+                size_bytes += chunk
+        else:
+            size_bytes = b''
+            while len(size_bytes) < 8:
+                chunk = conn.recv(8 - len(size_bytes))
+                if not chunk:
+                    return None
+                size_bytes += chunk
         
         size = int.from_bytes(size_bytes, 'big')
         
@@ -81,12 +104,27 @@ class SkyNode:
             raise ValueError(f"Received zero size (raw: {size_bytes.hex()})")
         
         data = b''
+        last_pct = -1
         while len(data) < size:
             remaining = size - len(data)
             chunk = conn.recv(min(remaining, 1048576))
             if not chunk:
                 raise ConnectionError(f"Connection closed while receiving (got {len(data)}/{size} bytes)")
             data += chunk
+
+            if msg_type == b'W' and size > 0:
+                pct = int(len(data) * 100 / size)
+                if pct != last_pct:
+                    last_pct = pct
+                    bar_len = 30
+                    filled = int(bar_len * pct / 100)
+                    bar = "#" * filled + "-" * (bar_len - filled)
+                    label = f"Layer {layer_idx}" if layer_idx is not None else "Weights"
+                    sys.stdout.write(f"\r>>> {label} download [{bar}] {pct}%")
+                    sys.stdout.flush()
+        if msg_type == b'W':
+            sys.stdout.write("\n")
+            sys.stdout.flush()
         
         try:
             return pickle.loads(data)

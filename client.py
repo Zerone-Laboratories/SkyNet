@@ -4,7 +4,7 @@ import sys
 import argparse
 
 class InferenceClient:
-    def __init__(self, server_host='localhost', server_port=3001):
+    def __init__(self, server_host='35.184.98.47', server_port=3001):
         self.server_host = server_host
         self.server_port = server_port
     
@@ -85,7 +85,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='SkyNet Inference Client')
     parser.add_argument('--init-weights', action='store_true', 
                         help='Trigger weight distribution to nodes')
-    parser.add_argument('--host', type=str, default='localhost',
+    parser.add_argument('--host', type=str, default='35.184.98.47',
                         help='Server host (default: localhost)')
     parser.add_argument('--port', type=int, default=3001,
                         help='Server port (default: 3001)')

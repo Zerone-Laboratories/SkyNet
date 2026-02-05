@@ -241,10 +241,19 @@ class SkyNet:
     
     def send_large_data(self, conn, data):
         try:
-            serialized = pickle.dumps(data)
+            serialized = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
             size = len(serialized)
+
+            if isinstance(data, dict) and data.get('cmd') == 'LOAD_WEIGHTS':
+                msg_type = b'W'
+                layer_idx = int(data.get('layer_idx', 0))
+                header = msg_type + layer_idx.to_bytes(4, 'big') + size.to_bytes(8, 'big')
+            else:
+                msg_type = b'M'
+                header = msg_type + size.to_bytes(8, 'big')
+
             # Combine into single send to prevent interleaving
-            message = size.to_bytes(8, 'big') + serialized
+            message = header + serialized
             conn.sendall(message)
             return True
         except Exception as e:
@@ -254,12 +263,32 @@ class SkyNet:
     def recv_large_data(self, conn):
         """Receive large data - uses blocking mode"""
         try:
-            size_bytes = b''
-            while len(size_bytes) < 8:
-                chunk = conn.recv(8 - len(size_bytes))
-                if not chunk:
-                    return None
-                size_bytes += chunk
+            msg_type = conn.recv(1)
+            if not msg_type:
+                return None
+
+            if msg_type == b'W':
+                layer_bytes = b''
+                while len(layer_bytes) < 4:
+                    chunk = conn.recv(4 - len(layer_bytes))
+                    if not chunk:
+                        return None
+                    layer_bytes += chunk
+                # layer_idx = int.from_bytes(layer_bytes, 'big')  # currently unused on server
+
+                size_bytes = b''
+                while len(size_bytes) < 8:
+                    chunk = conn.recv(8 - len(size_bytes))
+                    if not chunk:
+                        return None
+                    size_bytes += chunk
+            else:
+                size_bytes = b''
+                while len(size_bytes) < 8:
+                    chunk = conn.recv(8 - len(size_bytes))
+                    if not chunk:
+                        return None
+                    size_bytes += chunk
             
             size = int.from_bytes(size_bytes, 'big')
             data = b''
